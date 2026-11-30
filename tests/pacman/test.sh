@@ -249,6 +249,68 @@ eq "solo is 1.0-1" "1.0-1" "$(ver solo)"
 eq "its existing hold stays" "solo " "$(ignored)"
 
 # ---------------------------------------------------------------------------
+t "a hold that fails is reported and not recorded (issue #23)"
+reset_stack
+cp "$SHIM_DIR/sudo" "$SHIM_DIR/sudo.ok"
+sudo_fails() { # like a wrong or cancelled password; counts the calls
+    printf '#!/bin/bash\necho "$*" >> "$(dirname "$0")/sudo-calls"\necho "sudo: a password is required" >&2\nexit 1\n' > "$SHIM_DIR/sudo"
+    chmod +x "$SHIM_DIR/sudo"; : > "$SHIM_DIR/sudo-calls"
+}
+sudo_works() { cp "$SHIM_DIR/sudo.ok" "$SHIM_DIR/sudo"; }
+sudo_fails
+out=$(add_hold_entry solo pacman 7 2>&1); rc=$?
+keep_out hold-fails "$out"
+eq "add_hold_entry returns an error" 1 "$rc"
+lacks "no success message" "$out" "Successfully"
+contains "says the hold was not placed" "$out" "Hold NOT placed on solo (pacman)"
+contains "shows the sudo error" "$out" "sudo: a password is required"
+eq "pacman.conf unchanged" "" "$(ignored)"
+eq "nothing recorded" "" "$(cat "$HOLD_FILE")"
+fzf_picks '^pacman$' '^nvidia-utils$'
+: > "$SHIM_DIR/sudo-calls"
+out=$(create_hold_wizard 2>&1 <<< $'y\n7\n\n')
+lacks "set hold: no success message" "$out" "Successfully"
+not_held=$(sed -n 's/^Hold NOT placed on \(.*\) (pacman).*/\1/p' <<< "$out")
+eq "set hold: names every package that is not held" "$(sorted $STACK)" "$(sorted $not_held)"
+eq "set hold: one sudo password for the whole set" 1 "$(wc -l < "$SHIM_DIR/sudo-calls")"
+eq "set hold: pacman.conf unchanged" "" "$(ignored)"
+eq "set hold: nothing recorded" "" "$(cat "$HOLD_FILE")"
+out=$(add_hold_entry solo pacman soon 2>&1); rc=$?
+eq "non-numeric days are refused" 1 "$rc"
+contains "and explained" "$out" "Hold days must be a whole number"
+# removing: the entry stays while the hold is still in place
+sudo_works
+fzf_picks '^pacman$' '^nvidia-utils$'
+create_hold_wizard >/dev/null 2>&1 <<< $'y\n7\n\n'
+file_before=$(cat "$HOLD_FILE")
+sudo_fails
+out=$(unhold_packages pacman nvidia-utils 2>&1); rc=$?
+eq "unhold returns an error" 1 "$rc"
+contains "says the hold was not removed" "$out" "Hold NOT removed from nvidia-utils (pacman)"
+eq "the set stays held" "$(sorted $STACK)" "$(ignored)"
+eq "the entry stays listed" "$file_before" "$(cat "$HOLD_FILE")"
+fzf_picks '^nvidia-utils ' '2\. Remove hold'
+out=$(manage_holds 2>&1 <<< $'y\ny\n\n')
+contains "Manage holds: says the hold was not removed" "$out" "Hold NOT removed from"
+eq "Manage holds: the set stays held" "$(sorted $STACK)" "$(ignored)"
+eq "Manage holds: the entries stay listed" "$file_before" "$(cat "$HOLD_FILE")"
+# expiry: no update runs while the holds can't be removed
+sed -i 's/^libxnvctrl|pacman|[0-9]*|/libxnvctrl|pacman|1|/' "$HOLD_FILE"
+printf '#!/bin/bash\nshift\nyes | "$@" > "$(dirname "$0")/term-out" 2>&1\n' > "$SHIM_DIR/x-terminal-emulator"
+chmod +x "$SHIM_DIR/x-terminal-emulator"
+printf '0\n0\n' > "$SHIM_DIR/zenity-answers"   # review now / unhold & update
+check_holds >/dev/null 2>&1
+contains "expiry: says nothing was updated" "$(cat "$SHIM_DIR/term-out")" "Nothing was updated because the holds could not be removed."
+lacks "expiry: pacman -S never ran" "$(cat "$SHIM_DIR/sudo-calls")" "pacman -S"
+eq "expiry: the set stays held" "$(sorted $STACK)" "$(ignored)"
+eq "expiry: all 8 entries stay listed" 8 "$(grep -c '|pacman|[0-9]*|nvidia-utils$' "$HOLD_FILE")"
+sudo_works
+out=$(unhold_packages pacman $STACK 2>&1); rc=$?
+eq "with sudo working, unhold succeeds" 0 "$rc"
+eq "and releases everything" "" "$(ignored)"
+eq "and clears the entries" "" "$(cat "$HOLD_FILE")"
+
+# ---------------------------------------------------------------------------
 t "command line"
 out=$("$REPO_DIR/rollback-mgr" --help 2>&1); rc=$?
 eq "--help exits 0" 0 "$rc"; contains "--help shows the linked command" "$out" "rollback-mgr linked <manager> <package>"

@@ -84,4 +84,37 @@ eq "libcurl4t64:i386 updated" "$NEW" "$(dver libcurl4t64:i386)"
 eq "no holds left" "" "$(holds)"
 eq "hold file empty" "" "$(cat "$HOLD_FILE")"
 
+# ---------------------------------------------------------------------------
+t "a hold that fails is reported and not recorded (issue #23)"
+cp "$SHIM_DIR/sudo" "$SHIM_DIR/sudo.ok"
+sudo_fails() { printf '#!/bin/bash\necho "sudo: a password is required" >&2\nexit 1\n' > "$SHIM_DIR/sudo"; chmod +x "$SHIM_DIR/sudo"; }
+sudo_works() { cp "$SHIM_DIR/sudo.ok" "$SHIM_DIR/sudo"; }
+sudo_fails
+fzf_picks '^apt$' '^curl$'
+out=$(create_hold_wizard 2>&1 <<< $'y\n7\n\n')
+keep_out apt-hold-fails "$out"
+lacks "no success message" "$out" "Successfully"
+contains "says the holds were not placed" "$out" "Hold NOT placed on curl"
+contains "shows the sudo error" "$out" "sudo: a password is required"
+eq "apt holds nothing" "" "$(holds)"
+eq "nothing recorded" "" "$(cat "$HOLD_FILE")"
+sudo_works
+fzf_picks '^apt$' '^curl$'
+out=$(create_hold_wizard 2>&1 <<< $'y\n7\n\n')
+lacks "with sudo working, no error" "$out" "NOT placed"
+eq "with sudo working, the set is held" "curl libcurl4t64 libcurl4t64:i386 " "$(holds)"
+eq "and all three are recorded" 3 "$(grep -c '|apt|[0-9]*|curl$' "$HOLD_FILE")"
+file_before=$(cat "$HOLD_FILE")
+mapfile -t held_names < <(cut -d'|' -f1 "$HOLD_FILE")
+sudo_fails
+out=$(unhold_packages apt "${held_names[@]}" 2>&1); rc=$?
+eq "unhold returns an error" 1 "$rc"
+contains "says the holds were not removed" "$out" "Hold NOT removed from"
+eq "apt holds are unchanged" "curl libcurl4t64 libcurl4t64:i386 " "$(holds)"
+eq "the entries stay listed" "$file_before" "$(cat "$HOLD_FILE")"
+sudo_works
+unhold_packages apt "${held_names[@]}" >/dev/null 2>&1
+eq "with sudo working, unhold clears apt" "" "$(holds)"
+eq "and the hold file" "" "$(cat "$HOLD_FILE")"
+
 summary "apt"

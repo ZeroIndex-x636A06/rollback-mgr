@@ -21,7 +21,7 @@ When you pick a package to downgrade or hold, Rollback Manager first works out i
 * packages that require an exact version of each other (for example a kernel module and its kernel),
 * packages on the same version that depend on each other (like `nvidia-utils` and `nvidia-settings`).
 
-It then shows the set, lets you choose a version (or, on Arch, an earlier state from your pacman history), lists every change, and only after you say yes runs **one** transaction for the whole set. Holds go on the whole set and expire together. If anything fails, the holds you had stay in place.
+It then shows the set, lets you choose a version (or, on Arch, an earlier state from your pacman history), lists every change, and only after you say yes runs **one** transaction for the whole set. Holds go on the whole set and expire together. If anything fails, the holds you had stay in place. A hold is only reported and listed once the package manager actually shows it (for example, a wrong or cancelled sudo password gives a clear "Hold NOT placed" message, and nothing is recorded), and a hold stays listed until it has really been removed.
 
 On Arch-based systems older versions are looked up, in this order, in the local package cache, your sync repos, the CachyOS archive (on CachyOS) and the Arch Linux Archive. If no prebuilt NVIDIA module exists for the version you picked, it offers to switch to the matching DKMS package for that version and keep your current kernel.
 

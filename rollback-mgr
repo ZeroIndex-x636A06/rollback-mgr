@@ -228,55 +228,115 @@ pacman_ignore_edit() {
             for (i = 1; i <= NR; i++) print line[i]
         }' "$conf" > "$tmp" || { rm -f "$tmp"; return 1; }
     # cp onto the existing file keeps its owner and permissions
-    if [ "$(md5sum < "$tmp")" != "$(md5sum < "$conf")" ]; then exec_quiet sudo cp "$tmp" "$conf"; fi
+    local rc=0
+    if [ "$(md5sum < "$tmp")" != "$(md5sum < "$conf")" ]; then run_shown_on_error sudo cp "$tmp" "$conf" || rc=1; fi
     rm -f "$tmp"
+    return $rc
+}
+
+# Run a command quietly, but show what it printed if it fails (a wrong or
+# cancelled sudo password, a package manager error), and return its status.
+run_shown_on_error() {
+    if [ "$VERBOSE" = true ]; then
+        "$@"
+        return
+    fi
+    local out rc
+    out=$("$@" 2>&1)
+    rc=$?
+    if [ $rc -ne 0 ] && [ -n "$out" ]; then printf '%s\n' "$out" | sed 's/^/  /' >&2; fi
+    return $rc
 }
 
 # Is the package held by the package manager itself (whoever set the hold)?
-is_held_system() {
-    local pkg=$1
+held_by_manager() { # pkg type
+    local pkg=$1 native
     case $2 in
         pacman) pacman-conf IgnorePkg 2>/dev/null | tr ' ' '\n' | grep -qxF -- "$pkg" ;;
-        apt) apt-mark showhold 2>/dev/null | grep -qxF -- "$pkg" ;;
+        apt)
+            # apt-mark lists native and arch-independent packages without ":arch"
+            native=$(dpkg --print-architecture 2>/dev/null)
+            apt-mark showhold 2>/dev/null | grep -qxF -e "$pkg" -e "${pkg%:"$native"}" -e "${pkg%:all}" ;;
+        dnf)
+            # dnf5 lists "Package name: X"; dnf4 lists "X-epoch:version-release.*"
+            dnf versionlock list 2>/dev/null \
+                | awk '/^Package name: / {print $3; next} /^[A-Za-z0-9]/ && !/ = / {sub(/-[0-9]+:.*/, ""); print}' \
+                | grep -qxF -- "$(dnf_lock_name "$pkg")" ;;
         *) return 1 ;;
     esac
 }
 
-apply_hold() {
-    local pkg=$1
-    local type=$2
+# Can we ask the package manager whether a hold is in place?
+hold_checkable() { case $1 in pacman|apt|dnf) return 0 ;; *) return 1 ;; esac; }
 
+# Some hold commands report success without doing anything (dnf versionlock
+# with a name it doesn't know), so check the result with the package manager.
+holds_not_as_expected() { # held|free type pkg... -> prints each package that isn't
+    local want=$1 type=$2 p; shift 2
+    hold_checkable "$type" || return 0
+    for p in "$@"; do
+        if held_by_manager "$p" "$type"; then
+            [ "$want" = held ] || echo "$p"
+        else
+            [ "$want" = free ] || echo "$p"
+        fi
+    done
+}
+
+# Hold or release several packages with one package manager call, so a linked
+# set needs one sudo password. Returns non-zero unless every package ended up
+# held (or released).
+apply_holds() { # type pkg...
+    set_holds held "$@"
+}
+
+remove_holds() { # type pkg...
+    set_holds free "$@"
+}
+
+set_holds() { # held|free type pkg...
+    local want=$1 type=$2 p rc=0; shift 2
+    [ $# -gt 0 ] || return 0
+    local remove=""
+    [ "$want" = free ] && remove="--remove"
     case $type in
-        flatpak-user) exec_quiet flatpak mask --user "$pkg" ;;
-        flatpak-system) exec_quiet sudo flatpak mask --system "$pkg" ;;
+        flatpak-user) for p in "$@"; do run_shown_on_error flatpak mask $remove --user "$p" || rc=1; done ;;
+        flatpak-system) for p in "$@"; do run_shown_on_error sudo flatpak mask $remove --system "$p" || rc=1; done ;;
         flatpak) # Legacy fallback
-            if flatpak list --columns=application,installation | grep -E "^${pkg}[[:space:]]" | grep -q "user"; then exec_quiet flatpak mask --user "$pkg"; fi
-            if flatpak list --columns=application,installation | grep -E "^${pkg}[[:space:]]" | grep -q "system"; then exec_quiet sudo flatpak mask --system "$pkg"; fi
-            ;;
-        apt) exec_quiet sudo apt-mark hold "$pkg" ;;
+            for p in "$@"; do
+                if flatpak list --columns=application,installation | grep -E "^${p}[[:space:]]" | grep -q "user"; then run_shown_on_error flatpak mask $remove --user "$p" || rc=1; fi
+                if flatpak list --columns=application,installation | grep -E "^${p}[[:space:]]" | grep -q "system"; then run_shown_on_error sudo flatpak mask $remove --system "$p" || rc=1; fi
+            done ;;
+        apt)
+            if [ "$want" = held ]; then run_shown_on_error sudo apt-mark hold "$@" || rc=1
+            else run_shown_on_error sudo apt-mark unhold "$@" || rc=1; fi ;;
         dnf)
-            if ! dnf versionlock --help >/dev/null 2>&1; then exec_quiet sudo dnf install -y 'dnf-command(versionlock)'; fi
-            exec_quiet sudo dnf versionlock add "$(dnf_lock_name "$pkg")" ;;
-        pacman) pacman_ignore_edit add "$pkg" ;;
+            local -a names
+            mapfile -t names < <(for p in "$@"; do dnf_lock_name "$p"; done | awk '!seen[$0]++')
+            if [ "$want" = held ]; then
+                if ! dnf versionlock --help >/dev/null 2>&1; then run_shown_on_error sudo dnf install -y 'dnf-command(versionlock)' || rc=1; fi
+                [ $rc -eq 0 ] && { run_shown_on_error sudo dnf versionlock add "${names[@]}" || rc=1; }
+            else
+                run_shown_on_error sudo dnf versionlock delete "${names[@]}" || rc=1
+            fi ;;
+        pacman)
+            if [ "$want" = held ]; then pacman_ignore_edit add "$@" || rc=1
+            else pacman_ignore_edit remove "$@" || rc=1; fi ;;
     esac
+    if [ $rc -eq 0 ]; then
+        local wrong
+        wrong=$(holds_not_as_expected "$want" "$type" "$@" | tr '\n' ' ')
+        if [ -n "$wrong" ]; then
+            if [ "$want" = held ]; then echo "  $type does not show a hold on: ${wrong% }" >&2
+            else echo "  $type still shows a hold on: ${wrong% }" >&2; fi
+            rc=1
+        fi
+    fi
+    return $rc
 }
 
-remove_hold() {
-    local pkg=$1
-    local type=$2
-
-    case $type in
-        flatpak-user) exec_quiet flatpak mask --remove --user "$pkg" ;;
-        flatpak-system) exec_quiet sudo flatpak mask --remove --system "$pkg" ;;
-        flatpak) # Legacy fallback
-            if flatpak list --columns=application,installation | grep -E "^${pkg}[[:space:]]" | grep -q "user"; then exec_quiet flatpak mask --remove --user "$pkg"; fi
-            if flatpak list --columns=application,installation | grep -E "^${pkg}[[:space:]]" | grep -q "system"; then exec_quiet sudo flatpak mask --remove --system "$pkg"; fi
-            ;;
-        apt) exec_quiet sudo apt-mark unhold "$pkg" ;;
-        dnf) exec_quiet sudo dnf versionlock delete "$(dnf_lock_name "$pkg")" ;;
-        pacman) pacman_ignore_edit remove "$pkg" ;;
-    esac
-}
+apply_hold() { apply_holds "$2" "$1"; }   # pkg type
+remove_hold() { remove_holds "$2" "$1"; } # pkg type
 
 # versionlock works on package names: "delete name.arch" silently does nothing in dnf5
 dnf_lock_name() {
@@ -290,6 +350,7 @@ dnf_lock_name() {
 # One line per hold: package|type|expiry[|set]
 # "set" names the linked set the hold belongs to (its primary package), so the
 # whole set expires, extends and unholds together.
+# The file only lists holds the package manager really has in place.
 
 hold_line() { grep -m1 "^$1|$2|" "$HOLD_FILE"; }
 
@@ -306,50 +367,79 @@ write_hold_line() { # pkg type exp [set]
     fi
 }
 
-add_hold_entry() {
-    local pkg=$1
-    local type=$2
-    local days=$3
-    local set=$4
+them_or_it() { [ "$1" -gt 1 ] && echo them || echo it; }
 
-    local exp_date
-    if [ "$days" -eq 0 ]; then
-        exp_date=0
-    else
-        exp_date=$(date -d "+$days days" +%s)
+# Hold packages and record the holds. Only holds the package manager really
+# placed are recorded or reported as placed.
+add_hold_entries() { # type days set pkg...
+    local type=$1 days=$2 set=$3 p; shift 3
+    [ $# -gt 0 ] || return 0
+    if [[ ! "$days" =~ ^[0-9]+$ ]]; then
+        echo "Hold days must be a whole number (0 for indefinite), so no hold was placed." >&2
+        return 1
     fi
 
-    local already_held=false
-    if grep -q "^$pkg|$type|" "$HOLD_FILE"; then
-        already_held=true
-    fi
+    local exp_date=0
+    [ "$days" -eq 0 ] || exp_date=$(date -d "+$days days" +%s)
 
-    write_hold_line "$pkg" "$type" "$exp_date" "$set"
+    local applied=true
+    apply_holds "$type" "$@" || applied=false
 
-    apply_hold "$pkg" "$type"
-
-    if [ "$already_held" = true ]; then
-        if [ "$days" -eq 0 ]; then
-            echo "Package $pkg ($type) is already being held. Expiration updated to Indefinite."
-        else
-            echo "Package $pkg ($type) is already being held. Expiration updated to $days days."
+    local -a failed=()
+    for p in "$@"; do
+        if [ "$applied" = false ] && ! { hold_checkable "$type" && held_by_manager "$p" "$type"; }; then
+            failed+=("$p")
+            continue
         fi
-    else
-        if [ "$days" -eq 0 ]; then
-            echo "Successfully placed indefinite hold on $pkg ($type)."
+        local already_held=false
+        if grep -q "^$p|$type|" "$HOLD_FILE"; then already_held=true; fi
+        write_hold_line "$p" "$type" "$exp_date" "$set"
+        if [ "$already_held" = true ]; then
+            if [ "$days" -eq 0 ]; then
+                echo "Package $p ($type) is already being held. Expiration updated to Indefinite."
+            else
+                echo "Package $p ($type) is already being held. Expiration updated to $days days."
+            fi
         else
-            echo "Successfully placed hold on $pkg ($type) for $days days."
+            if [ "$days" -eq 0 ]; then
+                echo "Successfully placed indefinite hold on $p ($type)."
+            else
+                echo "Successfully placed hold on $p ($type) for $days days."
+            fi
         fi
+    done
+
+    if [ ${#failed[@]} -gt 0 ]; then
+        echo "Hold NOT placed on ${failed[*]} ($type), so the next update can still replace $(them_or_it ${#failed[@]}). Nothing was recorded for $(them_or_it ${#failed[@]}); try again." >&2
+        return 1
     fi
+    return 0
 }
 
-# Remove holds and hold-file entries (used by the expiry update terminal)
-unhold_packages() {
+add_hold_entry() { add_hold_entries "$2" "$3" "$4" "$1"; } # pkg type days [set]
+
+# Remove holds and their hold-file entries. An entry stays while its hold is
+# still in place, so the tool never loses track of a hold.
+unhold_packages() { # type pkg...
     local type=$1 p; shift
+    [ $# -gt 0 ] || return 0
+    local removed=true
+    remove_holds "$type" "$@" || removed=false
+
+    local -a kept=()
     for p in "$@"; do
-        remove_hold "$p" "$type"
+        if [ "$removed" = false ] && ! { hold_checkable "$type" && ! held_by_manager "$p" "$type"; }; then
+            kept+=("$p")
+            continue
+        fi
         sed -i "/^$p|$type|/d" "$HOLD_FILE"
     done
+
+    if [ ${#kept[@]} -gt 0 ]; then
+        echo "Hold NOT removed from ${kept[*]} ($type): $(them_or_it ${#kept[@]}) stay held and listed." >&2
+        return 1
+    fi
+    return 0
 }
 
 # --- Linked package sets ---
@@ -1321,12 +1411,19 @@ dnf_set_downgrade() { # primary (name.arch)
     # transaction and put back every lock that was there, whatever happens
     local -a locked=()
     for m in "${SET_NAMES[@]}"; do
-        if grep -q "^$m|dnf|" "$HOLD_FILE" || grep -q "^${m%.*}|dnf|" "$HOLD_FILE"; then locked+=("$m"); remove_hold "${m%.*}" dnf; fi
+        if grep -q "^$m|dnf|" "$HOLD_FILE" || grep -q "^${m%.*}|dnf|" "$HOLD_FILE"; then locked+=("$m"); fi
     done
+    if [ ${#locked[@]} -gt 0 ] && ! remove_holds dnf "${locked[@]}"; then
+        apply_holds dnf "${locked[@]}" >/dev/null 2>&1
+        echo "Could not lift the versionlocks on the set, so nothing was changed."
+        return 1
+    fi
     # shellcheck disable=SC2086
     sudo dnf downgrade -y $TXN_FLAGS "${specs[@]}"
     local status=$?
-    for m in "${locked[@]}"; do apply_hold "${m%.*}" dnf; done
+    if [ ${#locked[@]} -gt 0 ] && ! apply_holds dnf "${locked[@]}"; then
+        echo "Could not put the versionlocks back on ${locked[*]}, so the next update can replace them. Hold them again from the menu."
+    fi
     [ $status -eq 0 ] || return 1
     FINAL_MEMBERS=("${SET_NAMES[@]}")
     return 0
@@ -1382,16 +1479,26 @@ perform_downgrade() {
     local prev_entry
     prev_entry=$(grep "^$pkg|$type|" "$HOLD_FILE")
 
+    if [ -n "$prev_entry" ] || hold_checkable "$type"; then
+        if ! remove_hold "$pkg" "$type"; then
+            echo "Could not lift the hold on $pkg ($type), so nothing was downgraded."
+            return 1
+        fi
+    else
+        remove_hold "$pkg" "$type" 2>/dev/null # a flatpak mask set outside rollback-mgr, if any
+    fi
     sed -i "/^$pkg|$type|/d" "$HOLD_FILE"
-    remove_hold "$pkg" "$type"
 
     run_downgrade "$pkg" "$type"
     local status=$?
 
     if [ $status -ne 0 ] && [ -n "$prev_entry" ]; then
-        echo "$prev_entry" >> "$HOLD_FILE"
-        apply_hold "$pkg" "$type"
-        echo "Hold on $pkg ($type) restored."
+        if apply_hold "$pkg" "$type"; then
+            echo "$prev_entry" >> "$HOLD_FILE"
+            echo "Hold on $pkg ($type) restored."
+        else
+            echo "Could not put the hold on $pkg ($type) back, so the next update can replace it. Hold it again from the menu."
+        fi
     fi
 
     return $status
@@ -1417,7 +1524,12 @@ perform_set_downgrade() { # type primary
     if [ $status -ne 0 ]; then
         local m
         for m in "${SET_NAMES[@]}"; do
-            if grep -q "^$m|$type|" "$HOLD_FILE"; then echo "Hold on $m ($type) is still in place."; fi
+            grep -q "^$m|$type|" "$HOLD_FILE" || continue
+            if hold_checkable "$type" && ! held_by_manager "$m" "$type"; then
+                echo "Hold on $m ($type) is NOT in place, so the next update can replace it. Hold it again from the menu."
+            else
+                echo "Hold on $m ($type) is still in place."
+            fi
         done
         return 1
     fi
@@ -1734,7 +1846,9 @@ manage_holds() {
             "2. Remove hold")
                 read -p "Remove hold on ${targets[*]}? (y/n): " confirm
                 if [[ "$confirm" =~ ^[Yy]$ ]]; then
-                    unhold_packages "$target_type" "${targets[@]}"
+                    if ! unhold_packages "$target_type" "${targets[@]}"; then
+                        read -p "Press Enter to continue..."
+                    fi
                 fi
                 ;;
             *) continue ;;
@@ -1827,7 +1941,7 @@ downgrade_wizard() {
                 add_hold_entry "$TARGET_PKG" "flatpak-user" "$days"
                 add_hold_entry "$TARGET_PKG" "flatpak-system" "$days"
             else
-                for p in "${hold_pkgs[@]}"; do add_hold_entry "$p" "$PKG_TYPE" "$days" "$hold_set"; done
+                add_hold_entries "$PKG_TYPE" "$days" "$hold_set" "${hold_pkgs[@]}"
             fi
         fi
         if [ "$NEEDS_REBOOT" = true ]; then
@@ -1893,7 +2007,7 @@ create_hold_wizard() {
         add_hold_entry "$TARGET_PKG" "flatpak-system" "$days"
     else
         local p
-        for p in "${hold_pkgs[@]}"; do add_hold_entry "$p" "$PKG_TYPE" "$days" "$hold_set"; done
+        add_hold_entries "$PKG_TYPE" "$days" "$hold_set" "${hold_pkgs[@]}"
     fi
 
     echo ""
@@ -2120,8 +2234,9 @@ check_holds() {
         update_cmd="echo 'Authenticating...'; sudo -v; "
 
         if [ -n "$pacman_pkgs" ]; then
-            update_cmd+="'$self' __unhold pacman $pacman_pkgs; "
-            update_cmd+="sudo pacman -S $pacman_pkgs; "
+            # only update once the holds are really gone
+            update_cmd+="if '$self' __unhold pacman $pacman_pkgs; then sudo pacman -S $pacman_pkgs; "
+            update_cmd+="else echo Nothing was updated because the holds could not be removed.; fi; "
         fi
         if [ -n "$flatpak_user_pkgs" ]; then
             for p in $flatpak_user_pkgs; do update_cmd+="flatpak mask --remove --user ${p} $REDIRECT && sed -i \"/^${p}|flatpak-user|/d\" \"$HOLD_FILE\" ; "; done

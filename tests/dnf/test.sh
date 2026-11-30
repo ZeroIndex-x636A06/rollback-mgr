@@ -81,4 +81,41 @@ done
 eq "no locks left" "" "$(locks)"
 eq "hold file empty" "" "$(cat "$HOLD_FILE")"
 
+# ---------------------------------------------------------------------------
+t "a hold that fails is reported and not recorded (issue #23)"
+cp "$SHIM_DIR/sudo" "$SHIM_DIR/sudo.ok"
+sudo_fails() { printf '#!/bin/bash\necho "sudo: a password is required" >&2\nexit 1\n' > "$SHIM_DIR/sudo"; chmod +x "$SHIM_DIR/sudo"; }
+sudo_works() { cp "$SHIM_DIR/sudo.ok" "$SHIM_DIR/sudo"; }
+sudo_fails
+fzf_picks '^dnf$' '^xorg-x11-drv-nvidia\.x86_64'
+out=$(create_hold_wizard 2>&1 <<< $'y\n7\n\n')
+keep_out dnf-hold-fails "$out"
+lacks "no success message" "$out" "Successfully"
+contains "says the holds were not placed" "$out" "Hold NOT placed on xorg-x11-drv-nvidia.x86_64"
+contains "shows the sudo error" "$out" "sudo: a password is required"
+eq "no versionlocks" "" "$(locks)"
+eq "nothing recorded" "" "$(cat "$HOLD_FILE")"
+sudo_works
+out=$(apply_holds dnf no-such-package 2>&1); rc=$?
+eq "versionlock on a name dnf doesn't know: dnf says yes, the check says no" 1 "$rc"
+contains "and says so" "$out" "dnf does not show a hold on: no-such-package"
+fzf_picks '^dnf$' '^xorg-x11-drv-nvidia\.x86_64'
+out=$(create_hold_wizard 2>&1 <<< $'y\n7\n\n')
+lacks "with sudo working, no error" "$out" "NOT placed"
+held=$(locks)
+contains "with sudo working, the module is locked" "$held" "kmod-nvidia"
+contains "and the libs" "$held" "xorg-x11-drv-nvidia-libs"
+file_before=$(cat "$HOLD_FILE")
+mapfile -t held_names < <(cut -d'|' -f1 "$HOLD_FILE")
+sudo_fails
+out=$(unhold_packages dnf "${held_names[@]}" 2>&1); rc=$?
+eq "unhold returns an error" 1 "$rc"
+contains "says the holds were not removed" "$out" "Hold NOT removed from"
+eq "the locks are unchanged" "$held" "$(locks)"
+eq "the entries stay listed" "$file_before" "$(cat "$HOLD_FILE")"
+sudo_works
+unhold_packages dnf "${held_names[@]}" >/dev/null 2>&1
+eq "with sudo working, unhold clears the locks" "" "$(locks)"
+eq "and the hold file" "" "$(cat "$HOLD_FILE")"
+
 summary "dnf"
