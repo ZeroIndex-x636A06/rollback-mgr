@@ -63,6 +63,9 @@ cleanup_tmp() {
 
 setup_systemd_timer() {
     local script_path=$(realpath "$0")
+    # The daily check runs the installed copy when there is one, so running a
+    # test or development copy doesn't move the timer onto that copy
+    [ -x /usr/local/bin/rollback-mgr ] && script_path=/usr/local/bin/rollback-mgr
     local systemd_dir="$HOME/.config/systemd/user"
     local service_file="$systemd_dir/rollback-mgr.service"
     local timer_file="$systemd_dir/rollback-mgr.timer"

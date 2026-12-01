@@ -376,6 +376,10 @@ check "the service runs the installed copy" grep -qx 'ExecStart=/usr/local/bin/r
 out=$(cd "$REPO_DIR" && HOME=$home bash install.sh 2>&1)
 contains "with a user systemd, install.sh enables the timer" "$out" "Daily expiry check enabled"
 check "via systemctl" grep -q 'enable --now rollback-mgr.timer' "$SHIM_DIR/systemctl-log"
+# running another copy (a test clone or the source folder) leaves the timer on the installed one
+fzf_picks '4\. Exit'
+HOME=$home "$REPO_DIR/rollback-mgr" >/dev/null 2>&1 < /dev/null
+check "running another copy keeps the timer on the installed copy" grep -qx 'ExecStart=/usr/local/bin/rollback-mgr check' "$home/.config/systemd/user/rollback-mgr.service"
 rm -f /usr/local/bin/rollback-mgr
 
 summary "pacman"
