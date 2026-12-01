@@ -337,9 +337,49 @@ out=$("$REPO_DIR/rollback-mgr" --help 2>&1); rc=$?
 eq "--help exits 0" 0 "$rc"; contains "--help shows the linked command" "$out" "rollback-mgr linked <manager> <package>"
 "$REPO_DIR/rollback-mgr" --bogus >/dev/null 2>&1; eq "unknown option exits 1" 1 "$?"
 "$REPO_DIR/rollback-mgr" linked pacman >/dev/null 2>&1; eq "linked with a missing argument exits 1" 1 "$?"
-printf '#!/bin/bash\necho "$*" >> "$(dirname "$0")/systemctl-log"\n' > "$SHIM_DIR/systemctl"; chmod +x "$SHIM_DIR/systemctl"
+# systemctl shim: logs its arguments; is-enabled fails until "enable" has run
+cat > "$SHIM_DIR/systemctl" <<'EOF'
+#!/bin/bash
+d=$(dirname "$0"); echo "$*" >> "$d/systemctl-log"
+[ -n "$SYSTEMCTL_FAIL" ] && exit 1
+case " $* " in
+    *" is-enabled "*) [ -e "$d/systemctl-enabled" ] ;;
+    *" enable "*) touch "$d/systemctl-enabled" ;;
+esac
+EOF
+chmod +x "$SHIM_DIR/systemctl"
 fzf_picks '4\. Exit'
-HOME=$(mktemp -d) "$REPO_DIR/rollback-mgr" >/dev/null 2>&1 < /dev/null; eq "main menu opens and exits cleanly" 0 "$?"
+home=$(mktemp -d)
+HOME=$home "$REPO_DIR/rollback-mgr" >/dev/null 2>&1 < /dev/null; eq "main menu opens and exits cleanly" 0 "$?"
 check "the daily timer is enabled on first run" grep -q 'enable --now rollback-mgr.timer' "$SHIM_DIR/systemctl-log"
+: > "$SHIM_DIR/systemctl-log"; fzf_picks '4\. Exit'
+HOME=$home "$REPO_DIR/rollback-mgr" >/dev/null 2>&1 < /dev/null
+lacks "an enabled timer is left alone on later runs" "$(cat "$SHIM_DIR/systemctl-log")" "enable --now"
+
+# ---------------------------------------------------------------------------
+t "fresh install"
+rm -f "$SHIM_DIR/zenity" "$SHIM_DIR/systemctl-enabled"; hash -r
+command -v zenity >/dev/null && echo "  (zenity is installed in this image; the no-zenity case is not covered)"
+home=$(mktemp -d)
+HOME=$home "$REPO_DIR/rollback-mgr" check >/dev/null 2>&1; eq "check with no holds passes without zenity" 0 "$?"
+printf 'solo|pacman|1\n' > "$home/.config/rollback-mgr/holds.txt"
+out=$(HOME=$home "$REPO_DIR/rollback-mgr" check 2>&1); rc=$?
+eq "check with an expired hold and no zenity fails" 1 "$rc"; contains "and says why" "$out" "Zenity is not installed"
+# install.sh in a container: no user systemd, so it can write the units but not enable them
+home=$(mktemp -d)
+out=$(cd "$REPO_DIR" && HOME=$home SYSTEMCTL_FAIL=1 bash install.sh 2>&1); rc=$?
+eq "install.sh succeeds without a user systemd" 0 "$rc"
+contains "and says the timer still needs enabling" "$out" "systemctl --user enable --now rollback-mgr.timer"
+check "the timer unit is written" test -f "$home/.config/systemd/user/rollback-mgr.timer"
+check "the service runs the installed copy" grep -qx 'ExecStart=/usr/local/bin/rollback-mgr check' "$home/.config/systemd/user/rollback-mgr.service"
+: > "$SHIM_DIR/systemctl-log"
+out=$(cd "$REPO_DIR" && HOME=$home bash install.sh 2>&1)
+contains "with a user systemd, install.sh enables the timer" "$out" "Daily expiry check enabled"
+check "via systemctl" grep -q 'enable --now rollback-mgr.timer' "$SHIM_DIR/systemctl-log"
+# running another copy (a test clone or the source folder) leaves the timer on the installed one
+fzf_picks '4\. Exit'
+HOME=$home "$REPO_DIR/rollback-mgr" >/dev/null 2>&1 < /dev/null
+check "running another copy keeps the timer on the installed copy" grep -qx 'ExecStart=/usr/local/bin/rollback-mgr check' "$home/.config/systemd/user/rollback-mgr.service"
+rm -f /usr/local/bin/rollback-mgr
 
 summary "pacman"

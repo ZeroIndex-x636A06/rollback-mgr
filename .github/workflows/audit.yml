@@ -122,6 +122,14 @@ jobs:
       - id: check_runs
         continue-on-error: true
         run: rollback-mgr check
+      # These containers run no systemd (let alone a user instance), so the
+      # installer can only write the timer units, not enable them; the
+      # install-ubuntu job checks that the timer is actually scheduled.
+      - id: timer_units_written
+        continue-on-error: true
+        run: |
+          test -f ~/.config/systemd/user/rollback-mgr.timer
+          grep -qx 'ExecStart=/usr/local/bin/rollback-mgr check' ~/.config/systemd/user/rollback-mgr.service
       - name: summary
         if: always()
         env:

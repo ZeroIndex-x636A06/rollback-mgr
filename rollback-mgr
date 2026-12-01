@@ -63,24 +63,21 @@ cleanup_tmp() {
 
 setup_systemd_timer() {
     local script_path=$(realpath "$0")
+    # The daily check runs the installed copy when there is one, so running a
+    # test or development copy doesn't move the timer onto that copy
+    [ -x /usr/local/bin/rollback-mgr ] && script_path=/usr/local/bin/rollback-mgr
     local systemd_dir="$HOME/.config/systemd/user"
     local service_file="$systemd_dir/rollback-mgr.service"
     local timer_file="$systemd_dir/rollback-mgr.timer"
 
-    if [ ! -f "$timer_file" ]; then
-        mkdir -p "$systemd_dir"
-
-        cat > "$service_file" <<EOF
-[Unit]
+    local service="[Unit]
 Description=Rollback Manager Daily Check
 
 [Service]
 Type=oneshot
-ExecStart=$script_path check
-EOF
+ExecStart=$script_path check"
 
-        cat > "$timer_file" <<EOF
-[Unit]
+    local timer="[Unit]
 Description=Run Rollback Manager Daily at 12:00
 
 [Timer]
@@ -88,12 +85,24 @@ OnCalendar=*-*-* 12:00:00
 Persistent=true
 
 [Install]
-WantedBy=timers.target
-EOF
+WantedBy=timers.target"
 
-        systemctl --user daemon-reload
-        systemctl --user enable --now rollback-mgr.timer
+    # Rewrite the units when missing or stale (e.g. first run was from the
+    # source folder, so ExecStart pointed there instead of /usr/local/bin)
+    local changed=false
+    mkdir -p "$systemd_dir"
+    if [ "$(cat "$service_file" 2>/dev/null)" != "$service" ]; then
+        printf '%s\n' "$service" > "$service_file"; changed=true
     fi
+    if [ "$(cat "$timer_file" 2>/dev/null)" != "$timer" ]; then
+        printf '%s\n' "$timer" > "$timer_file"; changed=true
+    fi
+
+    # Enabling needs a user systemd instance; containers and some SSH or
+    # sudo sessions have none, so retry on every run until it works
+    if [ "$changed" = true ]; then systemctl --user daemon-reload 2>/dev/null; fi
+    systemctl --user is-enabled --quiet rollback-mgr.timer 2>/dev/null && return 0
+    systemctl --user enable --now rollback-mgr.timer 2>/dev/null
 }
 
 # --- Core Functions ---
@@ -2091,41 +2100,6 @@ check_holds() {
     export DISPLAY="${DISPLAY:-:0}"
     export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
 
-    # Ensure Zenity is installed before attempting any GUI prompts
-    if ! command -v zenity &> /dev/null; then
-        local missing_action=""
-
-        # Check if notify-send supports interactive actions
-        if command -v notify-send &> /dev/null && notify-send --help 2>&1 | grep -q -- "--wait"; then
-            missing_action=$(notify-send -u critical -a "Rollback Manager" "Error: Missing Dependency" \
-                "Zenity is required for interactive prompts but is not installed." \
-                --action="install=Install Zenity" --action="ignore=Dismiss" --wait 2>/dev/null)
-        elif command -v notify-send &> /dev/null; then
-            notify-send -u critical -a "Rollback Manager" "Error: Missing Dependency" "Zenity is required for interactive prompts but is not installed."
-        fi
-
-        # If the user clicked "Install Zenity", launch a terminal to run the sudo command
-        if [ "$missing_action" = "install" ]; then
-            local install_cmd=""
-            if command -v pacman &> /dev/null; then
-                install_cmd="sudo pacman -S zenity"
-            elif command -v apt-get &> /dev/null; then
-                install_cmd="sudo apt-get install -y zenity"
-            elif command -v dnf &> /dev/null; then
-                install_cmd="sudo dnf install -y zenity"
-            fi
-
-            if [ -n "$install_cmd" ]; then
-                launch_terminal "echo 'Authenticating to install Zenity...'; $install_cmd"
-            else
-                launch_terminal "echo 'Could not determine package manager. Please install zenity manually.'"
-            fi
-        fi
-
-        echo "Rollback Manager: Zenity is not installed. Exiting background check." >&2
-        return 1
-    fi
-
     local current_date=$(date +%s)
     local temp_file=$(mktemp)
     local self
@@ -2174,6 +2148,43 @@ check_holds() {
         cat "$temp_file" > "$HOLD_FILE"
         rm -f "$temp_file"
         return
+    fi
+
+    # Zenity is only needed to prompt about expired holds, so a fresh install
+    # (no holds) or a machine without it still passes the daily check
+    if ! command -v zenity &> /dev/null; then
+        local missing_action=""
+
+        # Check if notify-send supports interactive actions
+        if command -v notify-send &> /dev/null && notify-send --help 2>&1 | grep -q -- "--wait"; then
+            missing_action=$(notify-send -u critical -a "Rollback Manager" "Error: Missing Dependency" \
+                "Zenity is required for interactive prompts but is not installed." \
+                --action="install=Install Zenity" --action="ignore=Dismiss" --wait 2>/dev/null)
+        elif command -v notify-send &> /dev/null; then
+            notify-send -u critical -a "Rollback Manager" "Error: Missing Dependency" "Zenity is required for interactive prompts but is not installed."
+        fi
+
+        # If the user clicked "Install Zenity", launch a terminal to run the sudo command
+        if [ "$missing_action" = "install" ]; then
+            local install_cmd=""
+            if command -v pacman &> /dev/null; then
+                install_cmd="sudo pacman -S zenity"
+            elif command -v apt-get &> /dev/null; then
+                install_cmd="sudo apt-get install -y zenity"
+            elif command -v dnf &> /dev/null; then
+                install_cmd="sudo dnf install -y zenity"
+            fi
+
+            if [ -n "$install_cmd" ]; then
+                launch_terminal "echo 'Authenticating to install Zenity...'; $install_cmd"
+            else
+                launch_terminal "echo 'Could not determine package manager. Please install zenity manually.'"
+            fi
+        fi
+
+        echo "Rollback Manager: Zenity is not installed. Exiting background check." >&2
+        rm -f "$temp_file"
+        return 1
     fi
 
     local user_action=""
@@ -2329,6 +2340,11 @@ case "$1" in
         show_linked "$2" "$3"
         exit $?
         ;;
+    __setup_timer)
+        # used by install.sh
+        setup_systemd_timer
+        exit $?
+        ;;
     __unhold)
         # used by the expiry update terminal
         shift
@@ -2337,7 +2353,7 @@ case "$1" in
         ;;
 esac
 
-setup_systemd_timer
+setup_systemd_timer || true
 
 # Ensure fzf is installed before launching the interactive UI
 if ! command -v fzf &> /dev/null; then
