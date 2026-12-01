@@ -29,7 +29,21 @@ sudo cp rollback-mgr /usr/local/bin/rollback-mgr
 sudo chmod +x /usr/local/bin/rollback-mgr
 
 echo "Configuring systemd background timers..."
-rollback-mgr check >/dev/null 2>&1
+if /usr/local/bin/rollback-mgr __setup_timer; then
+    echo "Daily expiry check enabled (rollback-mgr.timer)."
+else
+    echo "Warning: the timer units were written to ~/.config/systemd/user, but no user"
+    echo "systemd session was reachable to enable them. From a normal login session run:"
+    echo "    systemctl --user enable --now rollback-mgr.timer"
+    echo "(rollback-mgr also retries this each time you launch it.)"
+fi
+
+# The daily check prompts with zenity and notify-send (README: Dependencies)
+for dep in zenity notify-send; do
+    if ! command -v "$dep" &> /dev/null; then
+        echo "Note: '$dep' is not installed; expiry reminders need it (see README: Dependencies)."
+    fi
+done
 
 echo "Installation complete."
 echo "You can now safely delete this folder. Just type 'rollback-mgr' from anywhere to launch the tool."
