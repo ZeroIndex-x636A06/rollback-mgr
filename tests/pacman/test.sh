@@ -237,6 +237,24 @@ check "the DKMS module is held with the set" grep -q '^nvidia-open-dkms|pacman|0
 lacks "the removed module is not held" "$(ignored)" "linux-fake-nvidia-open"
 
 # ---------------------------------------------------------------------------
+t "restoring a state from before the prebuilt module offers the DKMS module again"
+# reset_stack just swapped the 550 DKMS setup above for the 570 prebuilt module,
+# so pacman history has a 550 state in which linux-fake-nvidia-open wasn't installed
+reset_stack
+fzf_picks '^pacman$' '^nvidia-utils$' 'Restore the set' 'nvidia-utils 550\.1-1'
+# answers: set? / replace with DKMS? / apply? / hold? (no) / enter
+out=$(downgrade_wizard 2>&1 <<< $'y\ny\ny\nn\n\n')
+keep_out restore-dkms "$out"
+contains "explains why the module is swapped" "$out" "linux-fake-nvidia-open wasn't installed back then, and it only works with NVIDIA 570.1."
+lacks "no dead end" "$out" "That earlier state doesn't fit together"
+eq "nvidia-utils restored to 550.1-1" "550.1-1" "$(ver nvidia-utils)"
+eq "lib32-nvidia-utils restored to 550.1-1" "550.1-1" "$(ver lib32-nvidia-utils)"
+eq "nvidia-open-dkms 550.1-1 installed again" "550.1-1" "$(ver nvidia-open-dkms)"
+eq "prebuilt module removed" "" "$(ver linux-fake-nvidia-open)"
+eq "kernel left alone" "6.11.1-1" "$(ver linux-fake)"
+check "pacman reports nothing broken" pacman -Dk
+
+# ---------------------------------------------------------------------------
 t "a package with nothing linked rolls back on its own"
 reset_stack
 add_hold_entry solo pacman 30 >/dev/null

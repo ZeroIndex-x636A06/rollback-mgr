@@ -367,6 +367,8 @@ write_hold_line() { # pkg type exp [set]
     fi
 }
 
+for_days() { case $1 in 0) echo "indefinitely" ;; 1) echo "for 1 day" ;; *) echo "for $1 days" ;; esac; }
+
 them_or_it() { [ "$1" -gt 1 ] && echo them || echo it; }
 
 # Hold packages and record the holds. Only holds the package manager really
@@ -398,13 +400,13 @@ add_hold_entries() { # type days set pkg...
             if [ "$days" -eq 0 ]; then
                 echo "Package $p ($type) is already being held. Expiration updated to Indefinite."
             else
-                echo "Package $p ($type) is already being held. Expiration updated to $days days."
+                echo "Package $p ($type) is already being held. It is now held $(for_days "$days")."
             fi
         else
             if [ "$days" -eq 0 ]; then
                 echo "Successfully placed indefinite hold on $p ($type)."
             else
-                echo "Successfully placed hold on $p ($type) for $days days."
+                echo "Successfully placed hold on $p ($type) $(for_days "$days")."
             fi
         fi
     done
@@ -859,8 +861,8 @@ pacman_unit_has_module() { # unit -> prints the prebuilt NVIDIA module packages 
 # The prebuilt module for the wanted driver and the kernel you run doesn't exist
 # (CachyOS builds each module for one kernel and one driver). Replace it with
 # the DKMS module, which builds on your machine for whatever kernel is installed.
-pacman_try_dkms_swap() { # unit driver-version
-    local u=$1 drv=$2 m dk="nvidia-dkms" src v k hdr hv
+pacman_try_dkms_swap() { # unit driver-version [reason]
+    local u=$1 drv=$2 why=$3 m dk="nvidia-dkms" src v k hdr hv
     local -a mods
     mapfile -t mods < <(pacman_unit_has_module "$u")
     [ ${#mods[@]} -gt 0 ] || return 1
@@ -878,7 +880,7 @@ pacman_try_dkms_swap() { # unit driver-version
     fi
 
     echo ""
-    echo "No prebuilt ${mods[*]} was found that matches NVIDIA $(pacman_upver "$drv") and your kernel."
+    echo "${why:-No prebuilt ${mods[*]} was found that matches NVIDIA $(pacman_upver "$drv") and your kernel.}"
     echo "rollback-mgr can replace it with $dk $v, which builds the NVIDIA module on your machine."
     echo "It needs the dkms package and your kernel's headers, which will be added if missing."
     read -p "Replace ${mods[*]} with $dk $v? (y/N): " swap_ans
@@ -1043,10 +1045,12 @@ pacman_restore_points() { # prints: when  summary  state(name=ver,...)
 
 pacman_resolve_restore() { # state
     local pair m v src
-    local -a missing=()
+    local -a missing=() new_mods=()
     for pair in ${1//,/ }; do
         m=${pair%%=*}; v=${pair#*=}
         if [ -z "$v" ]; then
+            # a prebuilt NVIDIA module installed since then (the DKMS module was used before)
+            [[ " $(pacman_unit_has_module "${SET_UNIT[$m]}" | tr '\n' ' ') " == *" $m "* ]] && new_mods+=("$m")
             # installed after that point; leave it as it is
             ASSIGN[$m]=${SET_VER[$m]}; ASSIGN_SRC[$m]=""; ASSIGN_WHERE[$m]="not installed back then, left as is"
             pacman_load_info "$m" "${SET_VER[$m]}" ""
@@ -1078,6 +1082,12 @@ pacman_resolve_restore() { # state
             echo "The old ${missing[*]} wasn't found in your package cache or the archives."
             return 1
         fi
+    fi
+    if ! pacman_pins_ok && [ ${#new_mods[@]} -gt 0 ] && [ -n "${ASSIGN[nvidia-utils]}" ]; then
+        # the prebuilt module only fits the current driver; back then the module
+        # was built with DKMS, so offer that again
+        pacman_try_dkms_swap "${SET_UNIT[${new_mods[0]}]}" "${ASSIGN[nvidia-utils]}" \
+            "${new_mods[*]} wasn't installed back then, and it only works with NVIDIA $(pacman_upver "${SET_VER[nvidia-utils]}")." || true
     fi
     if ! pacman_pins_ok; then
         echo "That earlier state doesn't fit together: $PIN_CONFLICT"
@@ -1837,7 +1847,7 @@ manage_holds() {
         fi
 
         clear
-        local selected=$(echo -e "$formatted_list" | sed '/^$/d' | awk -F'|' '{print $1 "|" $2 "|" $3 "|" $4}' | column -t -s '|' | fzf --prompt="Select hold (Esc to exit) > " --height=15 --layout=reverse --header="PACKAGE  TYPE  EXPIRES  SET")
+        local selected=$( { echo "PACKAGE|TYPE|EXPIRES|SET"; echo -e "$formatted_list" | sed '/^$/d' | awk -F'|' '{print $1 "|" $2 "|" $3 "|" $4}'; } | table | fzf --prompt="Select hold (Esc to exit) > " --height=15 --layout=reverse --header-lines=1)
 
         if [ -z "$selected" ]; then return; fi
 
