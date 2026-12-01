@@ -1140,9 +1140,9 @@ pacman_run_plan() {
         echo "  (pacman will ask to remove the prebuilt module; answer y)"
     fi
 
-    echo ""
-    read -p "Apply these changes? (y/N): " apply_ans
-    [[ "$apply_ans" =~ ^[Yy]$ ]] || return 1
+    local changing=${#srcs[@]}
+    for m in "${SET_NAMES[@]}"; do [ "${ASSIGN[$m]}" = "remove" ] && changing=$((changing + 1)); done
+    confirm_plan "$changing" || return 1
 
     # shellcheck disable=SC2086
     sudo pacman -U $TXN_FLAGS "${srcs[@]}" || return 1
@@ -1311,9 +1311,7 @@ apt_set_downgrade() { # primary
         grep '^Remv ' <<< "$sim" | awk '{print "  " $2}'
     fi
 
-    echo ""
-    read -p "Apply these changes? (y/N): " apply_ans
-    [[ "$apply_ans" =~ ^[Yy]$ ]] || return 1
+    confirm_plan "${#specs[@]}" || return 1
     # --allow-change-held-packages leaves existing holds in place
     # shellcheck disable=SC2086
     sudo apt-get install -y --allow-downgrades --allow-change-held-packages $TXN_FLAGS "${specs[@]}" || return 1
@@ -1403,9 +1401,7 @@ dnf_set_downgrade() { # primary (name.arch)
     done
     if [ ${#specs[@]} -eq 0 ]; then echo "Nothing to change."; return 1; fi
 
-    echo ""
-    read -p "Apply these changes? (y/N): " apply_ans
-    [[ "$apply_ans" =~ ^[Yy]$ ]] || return 1
+    confirm_plan "${#specs[@]}" || return 1
 
     # versionlock blocks other versions, so lift locks on the set for the
     # transaction and put back every lock that was there, whatever happens
@@ -1749,6 +1745,41 @@ except Exception:
 
 # --- Menus ---
 
+# Rolling back part of a linked set is what breaks it (a driver without its
+# 32-bit libraries or kernel module), so a rollback is all of the set or nothing.
+# Returns 0 if the user accepts rolling back the whole set, 1 if they refuse.
+ask_set_rollback() { # pkg
+    local pkg=$1 n=${#SET_NAMES[@]} ans
+    [ "$n" -le 1 ] && return 0
+    echo ""
+    echo "$pkg is linked to $(( n - 1 )) other package(s) that must stay on the same version:"
+    print_linked_set
+    echo ""
+    echo "Rolling back $pkg on its own would leave these mismatched, so they go back together or not at all."
+    echo "You'll see the exact versions and confirm again before anything is installed."
+    read -p "Roll back all $n packages together? [y]es, all of them / [n]o, change nothing (Y/n): " ans
+    case "$ans" in
+        ""|[Yy]*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Final confirmation of a planned transaction. With more than one package
+# changing, the question names how many, so accepting or refusing is about the
+# whole set. Returns 0 only on an explicit yes.
+confirm_plan() { # number-of-packages-changing
+    local n=$1 ans
+    echo ""
+    if [ "$n" -gt 1 ]; then
+        read -p "Apply these changes to all $n packages? [y]es, all of them / [N]o, change nothing: " ans
+    else
+        read -p "Apply these changes? (y/N): " ans
+    fi
+    [[ "$ans" =~ ^[Yy] ]] && return 0
+    echo "Nothing was changed."
+    return 1
+}
+
 # Ask whether to act on the whole linked set; prints "set", "single" or "cancel"
 ask_set_scope() { # type pkg verb
     local type=$1 pkg=$2 verb=$3
@@ -1909,13 +1940,14 @@ downgrade_wizard() {
         fi
         stop_spinner
         TARGET_PKG=${SET_NAMES[0]:-$TARGET_PKG}
-        local scope
-        scope=$(ask_set_scope "$PKG_TYPE" "$TARGET_PKG" "Roll back")
-        if [ "$scope" = "single" ] && [ ${#SET_NAMES[@]} -gt 1 ]; then
-            echo "Rolling back only $TARGET_PKG. The package manager may refuse if the others need its exact version."
-            SET_NAMES=("$TARGET_PKG")
+        if ! ask_set_rollback "$TARGET_PKG"; then
+            echo ""
+            echo "Rollback refused. Nothing was changed: ${SET_NAMES[*]} stay on their current versions."
+            echo ""
+            read -p "Press Enter to return to menu..."
+            return
         fi
-        if [ "$scope" != "cancel" ] && perform_set_downgrade "$PKG_TYPE" "$TARGET_PKG"; then
+        if perform_set_downgrade "$PKG_TYPE" "$TARGET_PKG"; then
             success=true
             hold_pkgs=("${FINAL_MEMBERS[@]}")
             [ ${#FINAL_MEMBERS[@]} -gt 1 ] && hold_set=$TARGET_PKG

@@ -186,19 +186,22 @@ create_hold_wizard >/dev/null 2>&1 <<< $'y\n7\n'
 held_before=$(ignored); file_before=$(cat "$HOLD_FILE")
 fzf_picks '^pacman$' '^nvidia-utils$' 'Choose a version' '^560\.1-1'
 out=$(downgrade_wizard 2>&1 <<< $'y\nn\n\n')
+contains "refusing the plan says nothing changed" "$out" "Nothing was changed."
 contains "says it was cancelled" "$out" "Downgrade cancelled or failed."
 contains "says the holds are still in place" "$out" "Hold on linux-fake-nvidia-open (pacman) is still in place."
 eq "nothing was installed" "570.1-1" "$(ver nvidia-utils)"
 eq "pacman.conf holds unchanged" "$held_before" "$(ignored)"
 eq "hold file unchanged" "$file_before" "$(cat "$HOLD_FILE")"
 fresh_run
-fzf_picks '^pacman$' '^nvidia-utils$' 'Choose a version' '^560\.1-1'
-out=$(downgrade_wizard 2>&1 <<< $'o\n\n')
-keep_out only-this "$out"
-contains "only-this-package warns first" "$out" "Rolling back only nvidia-utils"
-contains "pacman's dry run refuses the lone downgrade" "$out" "pacman would refuse this change, so nothing was changed"
-contains "and says why" "$out" "nvidia-utils=570.1-1"
+fzf_picks '^pacman$' '^nvidia-utils$'
+out=$(downgrade_wizard 2>&1 <<< $'n\n\n')
+keep_out refuse-set "$out"
+lacks "there is no roll-back-only-one choice" "$out" "[o]nly"
+contains "refusing says nothing changed" "$out" "Rollback refused. Nothing was changed"
+lacks "no version menu after refusing" "$(cat "$FZF_LOG")" "Choose a version"
+lacks "no dry run after refusing" "$out" "Checking the transaction"
 eq "still nothing installed" "570.1-1" "$(ver nvidia-utils)"
+eq "lib32 still on the driver version" "570.1-1" "$(ver lib32-nvidia-utils)"
 eq "pacman.conf holds still unchanged" "$held_before" "$(ignored)"
 eq "hold file still unchanged" "$file_before" "$(cat "$HOLD_FILE")"
 
