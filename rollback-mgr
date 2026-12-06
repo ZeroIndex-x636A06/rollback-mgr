@@ -363,6 +363,12 @@ dnf_lock_name() {
 
 hold_line() { grep -m1 "^$1|$2|" "$HOLD_FILE"; }
 
+# Package names as rollback-mgr records them: pacman names, apt names with
+# ":arch", dnf names with ".arch" and flatpak app IDs. The hold file is
+# user-writable, so an entry whose name doesn't look like this is never acted
+# on (issue #2). A leading "-" would read as an option, so it's refused too.
+valid_pkg_name() { [[ $1 =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+:-]*$ ]]; }
+
 hold_set_members() { # set type -> member packages
     awk -F'|' -v s="$1" -v t="$2" '$4 == s && $2 == t {print $1}' "$HOLD_FILE"
 }
@@ -2094,6 +2100,18 @@ show_linked() { # type pkg
 
 # --- Background Check ---
 
+# Shell text for the expiry update terminal: release the holds with
+# "rollback-mgr __unhold", then update only if that worked. The terminal runs
+# this text with bash -c, so every word is quoted with %q and nothing from the
+# hold file can run as a command (issue #2).
+unhold_then_update_cmd() { # self type update-command pkg...
+    local self=$1 type=$2 update=$3 q="" p; shift 3
+    [ $# -gt 0 ] || return 0
+    for p in "$@"; do q+=" $(printf '%q' "$p")"; done
+    printf "if %q __unhold %q%s; then %s%s; else echo %q; fi; " \
+        "$self" "$type" "$q" "$update" "$q" "Nothing was updated because the holds could not be removed."
+}
+
 check_holds() {
     export XDG_RUNTIME_DIR="/run/user/$(id -u)"
     export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
@@ -2109,6 +2127,7 @@ check_holds() {
     local expired_sets=" "
     while IFS='|' read -r pkg type exp_date set; do
         [ -z "$pkg" ] || [ -z "$set" ] && continue
+        valid_pkg_name "$pkg" || continue
         if ! is_installed "$pkg" "$type"; then continue; fi
         if [ "$exp_date" -ne 0 ] && [ "$current_date" -ge "$exp_date" ]; then expired_sets+="$type:$set "; fi
     done < "$HOLD_FILE"
@@ -2119,9 +2138,16 @@ check_holds() {
     local expired_count=0
     while IFS='|' read -r pkg type exp_date set; do
         if [ -z "$pkg" ]; then continue; fi
+        local line="$pkg|$type|$exp_date${set:+|$set}"
+        if ! valid_pkg_name "$pkg"; then
+            # Keep the entry so nothing is lost, but never prompt about it or
+            # put it in a command
+            echo "Rollback Manager: ignoring a hold file entry that isn't a package name: $(printf '%q' "$pkg")" >&2
+            echo "$line" >> "$temp_file"
+            continue
+        fi
         if ! is_installed "$pkg" "$type"; then continue; fi
 
-        local line="$pkg|$type|$exp_date${set:+|$set}"
         local key=""
         if [ -n "$set" ] && [[ "$expired_sets" == *" $type:$set "* ]]; then
             key="set:$type:$set"
@@ -2286,35 +2312,14 @@ check_holds() {
 	if [ -n "$pacman_pkgs$flatpak_pkgs$flatpak_user_pkgs$flatpak_system_pkgs$apt_pkgs$dnf_pkgs" ]; then
         update_cmd="echo 'Authenticating...'; sudo -v; "
 
-        if [ -n "$pacman_pkgs" ]; then
-            # only update once the holds are really gone
-            update_cmd+="if '$self' __unhold pacman $pacman_pkgs; then sudo pacman -S $pacman_pkgs; "
-            update_cmd+="else echo Nothing was updated because the holds could not be removed.; fi; "
-        fi
-        if [ -n "$flatpak_user_pkgs" ]; then
-            for p in $flatpak_user_pkgs; do update_cmd+="flatpak mask --remove --user ${p} $REDIRECT && sed -i \"/^${p}|flatpak-user|/d\" \"$HOLD_FILE\" ; "; done
-            update_cmd+="flatpak update -y --user $flatpak_user_pkgs; "
-        fi
-        if [ -n "$flatpak_system_pkgs" ]; then
-            for p in $flatpak_system_pkgs; do update_cmd+="sudo flatpak mask --remove --system ${p} $REDIRECT && sed -i \"/^${p}|flatpak-system|/d\" \"$HOLD_FILE\" ; "; done
-            update_cmd+="flatpak update -y --system $flatpak_system_pkgs; "
-        fi
-        if [ -n "$flatpak_pkgs" ]; then
-            for p in $flatpak_pkgs; do
-                update_cmd+="if flatpak list --columns=application,installation | grep -E \"^${p}[[:space:]]\" | grep -q \"user\"; then flatpak mask --remove --user ${p} $REDIRECT; fi; "
-                update_cmd+="if flatpak list --columns=application,installation | grep -E \"^${p}[[:space:]]\" | grep -q \"system\"; then sudo flatpak mask --remove --system ${p} $REDIRECT; fi; "
-                update_cmd+="sed -i \"/^${p}|flatpak|/d\" \"$HOLD_FILE\" ; "
-            done
-            update_cmd+="flatpak update -y $flatpak_pkgs; "
-        fi
-        if [ -n "$apt_pkgs" ]; then
-            for p in $apt_pkgs; do update_cmd+="sudo apt-mark unhold ${p} $REDIRECT && sed -i \"/^${p}|apt|/d\" \"$HOLD_FILE\" ; "; done
-            update_cmd+="sudo apt-get --only-upgrade install -y $apt_pkgs; "
-        fi
-        if [ -n "$dnf_pkgs" ]; then
-            for p in $dnf_pkgs; do update_cmd+="sudo dnf versionlock delete $(dnf_lock_name "$p") $REDIRECT && sed -i \"/^${p}|dnf|/d\" \"$HOLD_FILE\" ; "; done
-            update_cmd+="sudo dnf upgrade -y $dnf_pkgs; "
-        fi
+        # Each package manager's holds come off through rollback-mgr itself,
+        # and the update only runs once every one of them is really gone
+        update_cmd+=$(unhold_then_update_cmd "$self" pacman "sudo pacman -S" $pacman_pkgs)
+        update_cmd+=$(unhold_then_update_cmd "$self" flatpak-user "flatpak update -y --user" $flatpak_user_pkgs)
+        update_cmd+=$(unhold_then_update_cmd "$self" flatpak-system "flatpak update -y --system" $flatpak_system_pkgs)
+        update_cmd+=$(unhold_then_update_cmd "$self" flatpak "flatpak update -y" $flatpak_pkgs)
+        update_cmd+=$(unhold_then_update_cmd "$self" apt "sudo apt-get --only-upgrade install -y" $apt_pkgs)
+        update_cmd+=$(unhold_then_update_cmd "$self" dnf "sudo dnf upgrade -y" $dnf_pkgs)
 
         update_cmd=$(printf "%s" "$update_cmd" | sed 's/[[:space:];]*$//')
         launch_terminal "$update_cmd"
