@@ -382,4 +382,107 @@ HOME=$home "$REPO_DIR/rollback-mgr" >/dev/null 2>&1 < /dev/null
 check "running another copy keeps the timer on the installed copy" grep -qx 'ExecStart=/usr/local/bin/rollback-mgr check' "$home/.config/systemd/user/rollback-mgr.service"
 rm -f /usr/local/bin/rollback-mgr
 
+# ---------------------------------------------------------------------------
+t "uninstall.sh releases every hold without breaking pacman.conf (issues #1, #2, #9)"
+# flatpak shim: logs its arguments; "mask" fails for apps listed in $FLATPAK_FAIL
+cat > "$SHIM_DIR/flatpak" <<'EOF2'
+#!/bin/bash
+d=$(dirname "$0"); echo "$*" >> "$d/flatpak-log"
+case $1 in
+    info|update) exit 0 ;;
+    list) exit 0 ;;
+    mask) for a in $FLATPAK_FAIL; do [ "${!#}" = "$a" ] && { echo "flatpak: cannot mask $a" >&2; exit 1; }; done; exit 0 ;;
+esac
+EOF2
+chmod +x "$SHIM_DIR/flatpak"; hash -r
+rm -f /tmp/PWNED*
+home=$(mktemp -d); mkdir -p "$home/.config/rollback-mgr"
+uhold="$home/.config/rollback-mgr/holds.txt"
+cp /etc/pacman.conf.pristine /etc/pacman.conf
+sed -i 's/^#IgnorePkg   =$/IgnorePkg   = lib32-nvidia-utils nvidia-utils solo/' /etc/pacman.conf
+printf '\n[core]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf
+cp /etc/pacman.conf "$home/before.conf"
+cat > "$uhold" <<'EOF2'
+nvidia-utils|pacman|0|nvidia-utils
+solo|pacman|0
+core|pacman|0
+pacman|pacman|0
+org.example.User|flatpak-user|0
+org.example.System|flatpak-system|0
+org.example.Legacy|flatpak|0
+x"; touch /tmp/PWNED1; "|pacman|0
+y'; touch /tmp/PWNED2; echo '|pacman|0
+$(touch /tmp/PWNED3)|apt|0
+-oops|apt|0
+EOF2
+: > "$SHIM_DIR/flatpak-log"; : > "$SHIM_DIR/systemctl-log"
+out=$(cd "$REPO_DIR" && HOME=$home bash uninstall.sh 2>&1 <<< $'y\nn\n'); rc=$?
+keep_out uninstall "$out"
+eq "uninstall finishes after the user continues" 0 "$rc"
+eq "only the hold nobody asked to release stays in IgnorePkg" "lib32-nvidia-utils " "$(ignored)"
+eq "HoldPkg is untouched" "HoldPkg     = pacman glibc" "$(grep '^HoldPkg' /etc/pacman.conf)"
+check "the [core] section header is untouched" grep -qx '\[core\]' /etc/pacman.conf
+check "the mirrorlist path is untouched" grep -qx 'Include = /etc/pacman.d/mirrorlist' /etc/pacman.conf
+eq "nothing but the IgnorePkg line changed" "$(grep -v '^IgnorePkg' "$home/before.conf")" "$(grep -v '^IgnorePkg' /etc/pacman.conf)"
+check "no injected command ran" test ! -e /tmp/PWNED1 -a ! -e /tmp/PWNED2 -a ! -e /tmp/PWNED3
+check "the flatpak-user hold was released" grep -qx 'mask --remove --user org.example.User' "$SHIM_DIR/flatpak-log"
+check "the flatpak-system hold was released" grep -qx 'mask --remove --system org.example.System' "$SHIM_DIR/flatpak-log"
+lacks "no success claim while holds remain" "$out" "All packages successfully unheld"
+contains "lists what stayed held" "$out" "These holds were NOT released"
+contains "the injected names are named, quoted" "$out" 'x\"\;\ touch\ /tmp/PWNED1\;\ \" (not a package name)'
+contains "a name that would read as an option is skipped" "$out" "-oops (not a package name)"
+eq "the hold file keeps only the entries it couldn't release" "4" "$(wc -l < "$uhold")"
+check "the timer was disabled" grep -q 'disable --now rollback-mgr.timer' "$SHIM_DIR/systemctl-log"
+
+t "uninstall.sh stops when a hold can't be released and the user says no"
+cp /etc/pacman.conf.pristine /etc/pacman.conf
+printf 'org.example.Stuck|flatpak-user|0\n' > "$uhold"
+: > "$SHIM_DIR/systemctl-log"
+out=$(cd "$REPO_DIR" && HOME=$home FLATPAK_FAIL=org.example.Stuck bash uninstall.sh 2>&1 <<< $'n\n'); rc=$?
+keep_out uninstall-stuck "$out"
+eq "uninstall exits non-zero" 1 "$rc"
+contains "says the hold stayed" "$out" "org.example.Stuck (flatpak-user)"
+contains "shows the flatpak error" "$out" "flatpak: cannot mask org.example.Stuck"
+lacks "no success claim" "$out" "All packages successfully unheld"
+eq "the entry stays in the hold file" "org.example.Stuck|flatpak-user|0" "$(cat "$uhold")"
+eq "nothing else was removed (timer left alone)" "" "$(cat "$SHIM_DIR/systemctl-log")"
+
+t "uninstall.sh with every hold released says so"
+printf 'solo|pacman|0\n' > "$uhold"
+sed -i 's/^#IgnorePkg   =$/IgnorePkg   = solo/' /etc/pacman.conf
+out=$(cd "$REPO_DIR" && HOME=$home bash uninstall.sh 2>&1 <<< $'n\n'); rc=$?
+eq "uninstall exits 0" 0 "$rc"
+contains "reports success" "$out" "All packages successfully unheld"
+eq "solo released" "" "$(ignored)"
+eq "hold file empty" "" "$(cat "$uhold")"
+
+t "expiry update: names from the hold file never run as commands (issue #2)"
+cp /etc/pacman.conf.pristine /etc/pacman.conf
+rm -f /tmp/PWNED*
+cat > "$SHIM_DIR/zenity" <<'EOF2'
+#!/bin/bash
+d=$(dirname "$0"); echo "$*" >> "$d/zenity-log"
+case " $* " in *" --question "*) exit 0 ;; esac
+EOF2
+printf '#!/bin/bash\n[ "$1" = --help ] && exit 0\n' > "$SHIM_DIR/notify-send"
+printf '#!/bin/bash\nshift\necho "$*" >> "$(dirname "$0")/term-log"\nyes | "$@"\n' > "$SHIM_DIR/x-terminal-emulator"
+chmod +x "$SHIM_DIR/zenity" "$SHIM_DIR/notify-send" "$SHIM_DIR/x-terminal-emulator"; hash -r
+: > "$SHIM_DIR/zenity-log"; : > "$SHIM_DIR/term-log"; : > "$SHIM_DIR/flatpak-log"
+HOME=$home
+HOLD_FILE="$home/.config/rollback-mgr/holds.txt"
+cat > "$HOLD_FILE" <<'EOF2'
+org.x;touch${IFS}/tmp/PWNED4;#|flatpak-user|1
+org.y$(touch${IFS}/tmp/PWNED5)|flatpak-system|1
+org.example.Good|flatpak-user|1
+EOF2
+err=$(check_holds 2>&1 >/dev/null)
+check "no injected command ran" test ! -e /tmp/PWNED4 -a ! -e /tmp/PWNED5
+contains "the bad entries are reported" "$err" "isn't a package name"
+eq "one prompt, for the real package only" 1 "$(grep -c -- '--title=Hold Expired' "$SHIM_DIR/zenity-log")"
+check "the real hold was released" grep -qx 'mask --remove --user org.example.Good' "$SHIM_DIR/flatpak-log"
+check "and then updated" grep -qx 'update -y --user org.example.Good' "$SHIM_DIR/flatpak-log"
+eq "the bad entries stay in the hold file, the released one is gone" "2" "$(wc -l < "$HOLD_FILE")"
+lacks "the good entry is gone" "$(cat "$HOLD_FILE")" "org.example.Good"
+rm -f "$SHIM_DIR/flatpak" "$SHIM_DIR/zenity" /tmp/PWNED*; hash -r
+
 summary "pacman"
